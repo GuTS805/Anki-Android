@@ -7,9 +7,12 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.DatabaseUtils
 import android.net.Uri
+import android.os.Bundle
 import android.os.Process
 import androidx.core.net.toUri
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import anki.import_export.CsvMetadata.DupeResolution
+import anki.import_export.CsvMetadata.MatchScope
 import com.ichi2.anki.BuildConfig
 import com.ichi2.anki.CollectionManager
 import com.ichi2.anki.EmptyApplicationCategory
@@ -17,9 +20,11 @@ import com.ichi2.anki.FlashCardsContract
 import com.ichi2.anki.RobolectricTest
 import com.ichi2.anki.libanki.Utils
 import com.ichi2.testutils.EmptyApplication
+import com.ichi2.testutils.denyPermissions
 import com.ichi2.testutils.grantPermissions
 import io.mockk.every
 import io.mockk.spyk
+import org.json.JSONObject
 import org.junit.Before
 import org.junit.Test
 import org.junit.experimental.categories.Category
@@ -34,6 +39,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -131,6 +137,16 @@ class CardContentProviderTest : RobolectricTest() {
 
     @Test
     fun `concurrent inserts of one new guid store at most one note`() {
+        assertRaceStoresOneNote { provider.insert(notesUri(), noteValues("b", "race-guid")) }
+    }
+
+    @Test
+    fun `insert and add or update of one new guid store at most one note`() {
+        assertRaceStoresOneNote { addOrUpdate(noteJson("race-guid")) }
+    }
+
+    /** @param otherClient adds a note with the guid "race-guid" */
+    private fun assertRaceStoresOneNote(otherClient: () -> Unit) {
         // finish provider startup, so a call from another thread doesn't wait for the main looper
         advanceRobolectricLooper()
         val racingCol = spyk(col)
@@ -139,7 +155,7 @@ class CardContentProviderTest : RobolectricTest() {
         every { racingCol.addNote(any(), any()) } answers {
             if (racer == null) {
                 // another client inserts the same guid after this insert passed validation
-                val other = thread { runCatching { provider.insert(notesUri(), noteValues("b", "race-guid")) } }
+                val other = thread { runCatching { otherClient() } }
                 racer = other
                 // wait until it has finished, or is blocked behind this insert
                 var waits = 0
@@ -201,6 +217,147 @@ class CardContentProviderTest : RobolectricTest() {
         row.remove(FlashCardsContract.Note.GUID)
         assertNotNull(provider.insert(notesUri(), row), "the copied note was inserted")
         assertEquals(2L, col.db.queryLongScalar("select count(distinct guid) from notes"))
+    }
+
+    @Test
+    fun `add or update matches notes by guid`() {
+        val existing = addRevBasicNoteDueToday("old front", "my back").update { addTag("mine") }
+        val schedule = scheduleOf(existing.id)
+        val deckId = addDeck("Shared")
+
+        val result =
+            addOrUpdate(
+                noteJson(existing.guId!!, deckId, fields = """["new front", null]"""),
+                noteJson("new-guid", deckId, fields = """["front", "back"]""", extra = """, "tags": ["a", "b"]"""),
+            )
+
+        assertCounts(result, added = 1, updated = 1)
+        val updated = col.getNote(existing.id)
+        assertEquals(listOf("new front", "my back"), updated.fields)
+        assertEquals(listOf("mine"), updated.tags)
+        assertEquals(schedule, scheduleOf(existing.id))
+        val added = col.getNote(col.db.queryLongScalar("select id from notes where guid = 'new-guid'"))
+        assertEquals(listOf("front", "back"), added.fields)
+        assertEquals(listOf("a", "b"), added.tags)
+        assertEquals(deckId, added.cards().single().did)
+    }
+
+    private fun scheduleOf(noteId: Long) = col.getNote(noteId).cards().map { listOf(it.id, it.did, it.type, it.queue, it.due) }
+
+    @Test
+    fun `add or update replaces the given tags`() {
+        val note = addBasicNote("front", "back").update { addTag("old") }
+
+        assertCounts(addOrUpdate(noteJson(note.guId!!, extra = """, "tags": ["new"]""")), updated = 1)
+
+        assertEquals(listOf("new"), col.getNote(note.id).tags)
+    }
+
+    @Test
+    fun `add or update reports notes which were not updated`() {
+        val same = addBasicNote("front", "back")
+        val otherType = addClozeNote("{{c1::text}}")
+
+        assertCounts(addOrUpdate(noteJson(same.guId!!), noteJson(otherType.guId!!)), unchanged = 1, conflicting = 1)
+
+        assertEquals("{{c1::text}}", col.getNote(otherType.id).fields[0])
+    }
+
+    @Test
+    fun `add or update with an invalid note changes nothing`() {
+        val existing = addBasicNote("front", "back")
+        val filtered = addDynamicDeck("Filtered")
+        val invalid =
+            listOf(
+                // would otherwise update the existing note, which has the same first field
+                noteJson("", fields = """["front", "changed"]"""),
+                noteJson("  "),
+                noteJson("valid"), // repeats the guid of the valid note
+                noteJson("a", fields = """["front"]"""),
+                noteJson("a", fields = """["", "back"]"""),
+                noteJson("a", fields = "[]"),
+                noteJson("a", deckId = filtered),
+                noteJson("a", deckId = 404),
+                noteJson("a", noteTypeId = 404),
+                // would otherwise add a second card for the same template
+                noteJson(existing.guId!!, extra = """, "cards": [{"interval": 5}]"""),
+                """{"guid": "a"}""",
+                "not json",
+            )
+        val notes = col.db.queryStringList("select guid || flds from notes")
+
+        for (note in invalid) {
+            assertFailsWith<IllegalArgumentException>(note) { addOrUpdate(noteJson("valid"), note) }
+        }
+        assertFailsWith<IllegalArgumentException> { provider.call(FlashCardsContract.Note.METHOD_ADD_OR_UPDATE, null, null) }
+
+        assertEquals(notes, col.db.queryStringList("select guid || flds from notes"))
+        assertEquals(1, col.cardCount())
+        assertEquals(2, col.decks.allNamesAndIds().size)
+    }
+
+    @Test
+    fun `add or update requires the permission`() {
+        denyPermissions("${BuildConfig.APPLICATION_ID}.permission.READ_WRITE_DATABASE")
+
+        assertFailsWith<SecurityException> { addOrUpdate(noteJson("guid")) }
+
+        assertEquals(0, col.noteCount())
+    }
+
+    @Test
+    fun `add or update keeps the CSV import options and can be undone`() {
+        // the user last imported a CSV with these options
+        col.config.set("csvDuplicateResolution", DupeResolution.DUPLICATE_VALUE)
+        col.config.set("matchScope", MatchScope.NOTETYPE_AND_DECK_VALUE)
+
+        addOrUpdate(noteJson("guid"))
+
+        assertCsvOptionsKept()
+        col.undo()
+        assertEquals(0, col.noteCount())
+        assertCsvOptionsKept()
+    }
+
+    private fun assertCsvOptionsKept() {
+        val csv = tempFolder.newFile().apply { writeText("a,b") }
+        val options = col.getCsvMetadata(csv.absolutePath, delimiter = null)
+        assertEquals(DupeResolution.DUPLICATE, options.dupeResolution)
+        assertEquals(MatchScope.NOTETYPE_AND_DECK, options.matchScope)
+    }
+
+    @Test
+    fun `an unknown method returns null`() {
+        // lets a client detect that its AnkiDroid is too old for a method
+        assertNull(provider.call("unknown", null, null))
+    }
+
+    private fun addOrUpdate(vararg notes: String): Bundle =
+        assertNotNull(provider.call(FlashCardsContract.Note.METHOD_ADD_OR_UPDATE, notes.joinToString(prefix = "[", postfix = "]"), null))
+
+    private fun noteJson(
+        guid: String,
+        deckId: Long = 1,
+        noteTypeId: Long = col.notetypes.basic.id,
+        fields: String = """["front", "back"]""",
+        extra: String = "",
+    ) = """{"guid": ${JSONObject.quote(guid)}, "notetype": $noteTypeId, "deck": $deckId, "fields": $fields$extra}"""
+
+    private fun assertCounts(
+        result: Bundle,
+        added: Int = 0,
+        updated: Int = 0,
+        unchanged: Int = 0,
+        conflicting: Int = 0,
+    ) {
+        val keys =
+            listOf(
+                FlashCardsContract.Note.RESULT_ADDED,
+                FlashCardsContract.Note.RESULT_UPDATED,
+                FlashCardsContract.Note.RESULT_UNCHANGED,
+                FlashCardsContract.Note.RESULT_CONFLICTING,
+            )
+        assertEquals(keys.zip(listOf(added, updated, unchanged, conflicting)), keys.map { it to result.getInt(it, -1) })
     }
 
     private fun notesUri(withDeck: Boolean = false) =

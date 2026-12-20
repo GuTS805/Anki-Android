@@ -325,6 +325,43 @@ public object FlashCardsContract {
          * Used only by bulkInsert() to specify which deck the notes should be placed in
          */
         public const val DECK_ID_QUERY_PARAM: String = "deckId"
+
+        /**
+         * Adds notes, or updates the ones whose [GUID] is already in the collection. An updated note keeps
+         * its cards and review history.
+         *
+         * ```
+         *      String notes = "[{\"guid\": \"abc\", \"notetype\": 123, \"deck\": 456, \"fields\": [\"front\", null], \"tags\": [\"a\"]}]";
+         *      Bundle result = cr.call(FlashCardsContract.AUTHORITY_URI, FlashCardsContract.Note.METHOD_ADD_OR_UPDATE, notes, null);
+         * ```
+         *
+         * * `guid`: must be non-blank, and not repeated
+         * * `notetype`: note type ID
+         * * `deck`: ID of the deck for new cards, which can't be filtered. Existing cards aren't moved
+         * * `fields`: one value for each field of the note type. `null` keeps the current value, or is empty in a new note.
+         * The first field can't be an empty string
+         * * `tags`: optional, replaces all tags of the note. If missing, the current tags are kept
+         *
+         * The result contains [RESULT_ADDED], [RESULT_UPDATED], [RESULT_UNCHANGED] and [RESULT_CONFLICTING].
+         * It is `null` if the installed version of AnkiDroid doesn't support this method.
+         *
+         * If any note is invalid, [IllegalArgumentException] is thrown and no notes are changed.
+         *
+         * Android limits the size of a call to around 1 MB: use several calls for a large deck.
+         */
+        public const val METHOD_ADD_OR_UPDATE: String = "add_or_update_notes"
+
+        /** Int: number of notes added by [METHOD_ADD_OR_UPDATE] */
+        public const val RESULT_ADDED: String = "added"
+
+        /** Int: number of notes updated by [METHOD_ADD_OR_UPDATE] */
+        public const val RESULT_UPDATED: String = "updated"
+
+        /** Int: number of notes which [METHOD_ADD_OR_UPDATE] didn't need to change */
+        public const val RESULT_UNCHANGED: String = "unchanged"
+
+        /** Int: number of notes which [METHOD_ADD_OR_UPDATE] didn't update, as the existing note has another note type */
+        public const val RESULT_CONFLICTING: String = "conflicting"
     }
 
     /**

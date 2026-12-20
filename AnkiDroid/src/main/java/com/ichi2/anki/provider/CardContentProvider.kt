@@ -15,8 +15,10 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.database.sqlite.SQLiteQueryBuilder
 import android.net.Uri
+import android.os.Bundle
 import android.webkit.MimeTypeMap
 import androidx.core.net.toUri
+import anki.import_export.ImportResponse
 import anki.scheduler.CardAnswer
 import com.ichi2.anki.AnkiDroidApp
 import com.ichi2.anki.BuildConfig
@@ -51,6 +53,11 @@ import com.ichi2.anki.observability.ChangeManager
 import com.ichi2.utils.FileUtil
 import com.ichi2.utils.FileUtil.internalizeUri
 import com.ichi2.utils.Permissions.arePermissionsDefinedInManifest
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import net.ankiweb.rsdroid.BackendException
 import net.ankiweb.rsdroid.exceptions.BackendDeckIsFilteredException
 import net.ankiweb.rsdroid.exceptions.BackendNotFoundException
@@ -911,14 +918,18 @@ class CardContentProvider : ContentProvider() {
         values: List<ContentValues>,
     ) {
         val guids = values.mapNotNull { it.getAsString(FlashCardsContract.Note.GUID) }
-        require(guids.none { it.isBlank() }) { "GUID must not be blank" }
-        require(guids.size == guids.toSet().size) { "GUID is repeated" }
+        requireValidGuids(guids)
         // 'guid' has no index: query in chunks, staying under SQLite's variable limit
         for (chunk in guids.chunked(900)) {
             val placeholders = chunk.joinToString { "?" }
             val used = col.db.queryScalar("select count() from notes where guid in ($placeholders)", *chunk.toTypedArray())
             require(used == 0) { "GUID is already in use: leave it out to insert a copy" }
         }
+    }
+
+    private fun requireValidGuids(guids: List<String>) {
+        require(guids.none { it.isBlank() }) { "GUID must not be blank" }
+        require(guids.size == guids.toSet().size) { "GUID is repeated" }
     }
 
     /**
@@ -1188,6 +1199,74 @@ class CardContentProvider : ContentProvider() {
         }
 
         return insertedUri
+    }
+
+    override fun call(
+        method: String,
+        arg: String?,
+        extras: Bundle?,
+    ): Bundle? {
+        if (method != FlashCardsContract.Note.METHOD_ADD_OR_UPDATE) return super.call(method, arg, extras)
+        if (!hasReadWritePermission()) {
+            throwSecurityException(method, null)
+        }
+        val col = getColUnsafe()
+        Timber.d(getLogMessage(method, null))
+
+        val notes = Json.decodeFromString<List<ImportedNote>>(requireNotNull(arg) { "No notes provided" })
+        val log =
+            synchronized(noteInsertLock) {
+                requireValidNotes(col, notes)
+                addOrUpdateNotes(col, notes)
+            }
+        if (log.newCount + log.updatedCount > 0) {
+            notifyAllValuesChanged()
+        }
+        return Bundle().apply {
+            putInt(FlashCardsContract.Note.RESULT_ADDED, log.newCount)
+            putInt(FlashCardsContract.Note.RESULT_UPDATED, log.updatedCount)
+            putInt(FlashCardsContract.Note.RESULT_UNCHANGED, log.duplicateCount)
+            putInt(FlashCardsContract.Note.RESULT_CONFLICTING, log.conflictingCount)
+        }
+    }
+
+    /**
+     * The backend silently skips or misinterprets invalid notes: a blank guid matches on the first field,
+     * and a repeated one is added twice
+     *
+     * @throws IllegalArgumentException if any of [notes] is invalid
+     */
+    private fun requireValidNotes(
+        col: Collection,
+        notes: List<ImportedNote>,
+    ) {
+        requireValidGuids(notes.map { it.guid })
+        for ((noteTypeId, notesOfType) in notes.groupBy { it.notetype }) {
+            val noteType = requireNotNull(col.notetypes.get(noteTypeId)) { "Note type $noteTypeId not found" }
+            require(notesOfType.all { it.fields.size == noteType.fields.size }) { "Incorrect number of fields for note type $noteTypeId" }
+        }
+        require(notes.none { it.fields.first() == "" }) { "The first field must not be empty" }
+        for (deckId in notes.map { it.deck }.distinct()) {
+            require(col.decks.getLegacy(deckId)?.isFiltered == false) { "Deck $deckId is filtered or not found" }
+        }
+    }
+
+    private fun addOrUpdateNotes(
+        col: Collection,
+        notes: List<ImportedNote>,
+    ): ImportResponse.Log {
+        // importing overwrites the options the user last chose for importing a CSV
+        val csvOptions = listOf("csvDuplicateResolution", "matchScope").associateWith { col.config.get<Int>(it) }
+        val json =
+            buildJsonObject {
+                put("dupe_resolution", "Update")
+                put("notes", Json.encodeToJsonElement(notes))
+            }
+        val log = col.importJsonString(json.toString()).log
+        for ((key, value) in csvOptions) {
+            if (value != null) col.config.set(key, value)
+        }
+        return log
     }
 
     private fun insertMediaFile(
@@ -1505,7 +1584,7 @@ class CardContentProvider : ContentProvider() {
 
     private fun throwSecurityException(
         methodName: String,
-        uri: Uri,
+        uri: Uri?,
     ) {
         val msg = "Permission not granted for: ${getLogMessage(methodName, uri)}"
         Timber.e("%s", msg)
@@ -1532,6 +1611,20 @@ class CardContentProvider : ContentProvider() {
      * Calling package might be rogue if it has not declared #READ_WRITE_PERMISSION in its manifest */
     private fun knownRogueClient(): Boolean = !context!!.arePermissionsDefinedInManifest(callingPackage!!, PERMISSION)
 }
+
+/**
+ * A note in [FlashCardsContract.Note.METHOD_ADD_OR_UPDATE], named as in the backend's JSON
+ *
+ * Unknown keys are rejected: the backend also accepts `cards`, which adds cards to an existing note
+ */
+@Serializable
+private data class ImportedNote(
+    val guid: String,
+    val notetype: NoteTypeId,
+    val deck: DeckId,
+    val fields: List<String?>,
+    val tags: List<String>? = null,
+)
 
 /** replaces [anki:play...] with [sound:] */
 private fun TemplateRenderOutput.questionWithFixedSoundTags() = replaceWithSoundTags(questionText, this)
